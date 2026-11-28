@@ -41,6 +41,35 @@
     }
   }
 
+  // ── Safe sessionStorage Wrapper ────────────────────────
+  // Accessing sessionStorage throws a SecurityError in sandboxed documents
+  // (e.g. raw gist pages served without the 'allow-same-origin' flag).
+  // These helpers degrade gracefully instead of crashing the content script.
+  function safeSessionGet(key) {
+    try {
+      return window.sessionStorage.getItem(key);
+    } catch (error) {
+      console.log('[Auto-Login] sessionStorage unavailable (sandboxed document):', error.message);
+      return null;
+    }
+  }
+
+  function safeSessionSet(key, value) {
+    try {
+      window.sessionStorage.setItem(key, value);
+    } catch (error) {
+      console.log('[Auto-Login] sessionStorage unavailable (sandboxed document):', error.message);
+    }
+  }
+
+  function safeSessionRemove(key) {
+    try {
+      window.sessionStorage.removeItem(key);
+    } catch (error) {
+      console.log('[Auto-Login] sessionStorage unavailable (sandboxed document):', error.message);
+    }
+  }
+
   // ── Vendor Detection Registry ──────────────────────────
   const DETECTORS = {
     openshift: {
@@ -278,7 +307,7 @@
               const sessionKey = `os-autologin-disabled-${matchedCluster.url}`;
 
               // Clear sessionStorage flag immediately
-              sessionStorage.removeItem(sessionKey);
+              safeSessionRemove(sessionKey);
               console.log(`[Auto-Login Content] Cleared sessionStorage disable flag for ${matchedCluster.name}`);
 
               if (matchedCluster.autoLoginDisabled) {
@@ -627,7 +656,7 @@
     console.log("[Auto-Login Content] Number of 'apps' segments in current URL:", currentAppsCount);
 
     // Check sessionStorage for the source cluster URL (set when user clicks Login)
-    let sourceClusterUrl = sessionStorage.getItem('os-autologin-source');
+    let sourceClusterUrl = safeSessionGet('os-autologin-source');
     console.log('[Auto-Login Content] Source cluster from session:', sourceClusterUrl);
 
     // Collect all potential matches with their specificity score
@@ -700,7 +729,7 @@
 
           if (matchingCluster) {
             sourceClusterUrl = matchingCluster.url;
-            sessionStorage.setItem('os-autologin-source', sourceClusterUrl);
+            safeSessionSet('os-autologin-source', sourceClusterUrl);
             console.log('[Auto-Login Content] ✅ Matched cluster from redirect_uri:', matchingCluster.name, matchingCluster.url);
 
             // CRITICAL: Use this cluster immediately for THIS request (don't wait for sessionStorage)
@@ -714,7 +743,7 @@
             // When redirect_uri points to a cluster we don't have saved (e.g., f10-c1),
             // we should NOT fall back to a similar cluster (e.g., f10 base cluster)
             // Set a flag to block auto-login for this page load
-            sessionStorage.setItem('os-autologin-blocked-missing-cluster', redirectAppsDomain);
+            safeSessionSet('os-autologin-blocked-missing-cluster', redirectAppsDomain);
           }
         }
       } catch (e) {
@@ -890,7 +919,7 @@
       const currentHost = window.location.hostname;
 
       // If we're on a console page (not OAuth), try to find exact match and store it
-      if (currentHost.includes('console-openshift-console') && !sessionStorage.getItem('os-autologin-source')) {
+      if (currentHost.includes('console-openshift-console') && !safeSessionGet('os-autologin-source')) {
         const exactMatch = clusters.find(c => {
           try {
             return currentUrl.startsWith(c.url) || currentHost === new URL(c.url).hostname;
@@ -898,13 +927,13 @@
         });
 
         if (exactMatch) {
-          sessionStorage.setItem('os-autologin-source', exactMatch.url);
+          safeSessionSet('os-autologin-source', exactMatch.url);
           console.log('[Auto-Login Content] Stored source cluster for OAuth tracking:', exactMatch.url);
         }
       }
 
       // Check if auto-login was blocked due to missing cluster
-      const blockedDomain = sessionStorage.getItem('os-autologin-blocked-missing-cluster');
+      const blockedDomain = safeSessionGet('os-autologin-blocked-missing-cluster');
       if (blockedDomain) {
         console.log('[Auto-Login Content] ⛔ Auto-login blocked - redirect points to unsaved cluster');
         console.log('[Auto-Login Content] Missing cluster apps domain:', blockedDomain);
@@ -940,7 +969,7 @@
 
         // IMMEDIATELY set sessionStorage flag to prevent any retries while chrome.storage saves
         const sessionKey = `os-autologin-disabled-${cluster.url}`;
-        sessionStorage.setItem(sessionKey, 'true');
+        safeSessionSet(sessionKey, 'true');
 
         // Show error banner to notify user
         showErrorBanner(cluster.name);
@@ -961,7 +990,7 @@
 
       // Check sessionStorage first (immediate check before storage loads)
       const sessionKey = `os-autologin-disabled-${cluster.url}`;
-      if (sessionStorage.getItem(sessionKey) === 'true') {
+      if (safeSessionGet(sessionKey) === 'true') {
         console.log('[Auto-Login Content] Auto-login temporarily disabled (sessionStorage) for this cluster');
         return;
       }
@@ -1112,7 +1141,7 @@
 
     document.getElementById('os-save-dismiss').addEventListener('click', () => {
       banner.remove();
-      sessionStorage.setItem('os-save-dismissed', 'true');
+      safeSessionSet('os-save-dismissed', 'true');
     });
 
     // Auto-dismiss after 20 seconds
@@ -1343,7 +1372,7 @@
       // Close modal function
       const closeModal = () => {
         overlay.remove();
-        sessionStorage.setItem('os-save-dismissed', 'true');
+        safeSessionSet('os-save-dismissed', 'true');
       };
 
       // Close button (X)
@@ -1518,9 +1547,9 @@
       overlay.addEventListener('click', (e) => {
         if (e.target === overlay) {
           // Clear captured credentials from session
-          sessionStorage.removeItem('os-captured-username');
-          sessionStorage.removeItem('os-captured-password');
-          sessionStorage.removeItem('os-captured-url');
+          safeSessionRemove('os-captured-username');
+          safeSessionRemove('os-captured-password');
+          safeSessionRemove('os-captured-url');
 
           overlay.remove();
         }
@@ -1555,7 +1584,7 @@
   // Check if we should show the save banner
   function checkAndShowSaveBanner() {
     // Don't show if already dismissed in this session
-    if (sessionStorage.getItem('os-save-dismissed') === 'true') return;
+    if (safeSessionGet('os-save-dismissed') === 'true') return;
 
     // Don't show on login pages
     if (detectVendor()) return;
@@ -1620,7 +1649,7 @@
           }
         });
 
-        if (!exists && sessionStorage.getItem('os-save-dismissed') !== 'true') {
+        if (!exists && safeSessionGet('os-save-dismissed') !== 'true') {
           // Auto-show the save form with pre-filled credentials
           console.log('[Auto-Login Content] Auto-showing save form with captured credentials');
           setTimeout(() => showSaveClusterForm(), 1000);
@@ -1639,7 +1668,7 @@
             const sessionKey = `os-autologin-disabled-${matchedCluster.url}`;
 
             // Clear sessionStorage flag
-            sessionStorage.removeItem(sessionKey);
+            safeSessionRemove(sessionKey);
 
             if (matchedCluster.autoLoginDisabled) {
               // Re-enable auto-login after successful manual login
