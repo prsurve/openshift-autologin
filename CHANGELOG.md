@@ -1,5 +1,19 @@
 # Release Notes
 
+## v3.3.1 - Security & Stability Fixes
+
+**Security:**
+- 🔒 **XSS Hardening** - Escape all untrusted values (cluster names, usernames, passwords, and page-derived text) before rendering them into auto-login banners and the save-cluster form. Previously a value containing `"` or HTML could break out of an attribute and inject markup/handlers (#32)
+
+**Bug Fixes:**
+- 🐛 **Sandboxed Documents** - Guard `sessionStorage` access so the content script degrades gracefully instead of throwing a `SecurityError` on sandboxed pages (e.g. raw gist pages served without `allow-same-origin`) (#31)
+
+**Internal:**
+- ✅ **Test Suite** - Added Jest unit tests and a CI test workflow (#30), plus coverage for the new HTML-escaping helper
+- ♻️ Minor content-script cleanup: shared `findFirst()` selector helper, removed a duplicate modal click handler, reset capture retry counter on re-entry
+
+---
+
 ## v3.3.0 - Version Bumps & Tooling Upgrades
 
 **Bug Fix:**
