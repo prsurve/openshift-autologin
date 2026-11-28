@@ -70,6 +70,26 @@
     }
   }
 
+  // ── HTML escaping ──────────────────────────────────────
+  // Prevents XSS/attribute-breakout when interpolating untrusted values
+  // (cluster names, usernames, passwords, page-derived text) into innerHTML.
+  function escapeHtml(str) {
+    return String(str ?? '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;');
+  }
+
+  // ── Find first matching element for a list of selectors ─
+  function findFirst(selectors) {
+    for (const sel of selectors) {
+      const el = document.querySelector(sel);
+      if (el) return el;
+    }
+    return null;
+  }
+
   // ── Vendor Detection Registry ──────────────────────────
   const DETECTORS = {
     openshift: {
@@ -126,30 +146,9 @@
     const detector = DETECTORS.vsphere;
 
     // Check for login form fields (try multiple selectors)
-    let hasUser = false;
-    let hasPass = false;
-    let hasSubmit = false;
-
-    for (const sel of detector.selectors.username) {
-      if (document.querySelector(sel)) {
-        hasUser = true;
-        break;
-      }
-    }
-
-    for (const sel of detector.selectors.password) {
-      if (document.querySelector(sel)) {
-        hasPass = true;
-        break;
-      }
-    }
-
-    for (const sel of detector.selectors.submit) {
-      if (document.querySelector(sel)) {
-        hasSubmit = true;
-        break;
-      }
-    }
+    const hasUser = !!findFirst(detector.selectors.username);
+    const hasPass = !!findFirst(detector.selectors.password);
+    const hasSubmit = !!findFirst(detector.selectors.submit);
 
     // Check URL patterns
     const url = window.location.href;
@@ -200,24 +199,9 @@
     }
 
     // Find fields using vendor-specific selectors
-    let userField = null;
-    let passField = null;
-    let submitBtn = null;
-
-    for (const sel of detector.selectors.username) {
-      userField = document.querySelector(sel);
-      if (userField) break;
-    }
-
-    for (const sel of detector.selectors.password) {
-      passField = document.querySelector(sel);
-      if (passField) break;
-    }
-
-    for (const sel of detector.selectors.submit) {
-      submitBtn = document.querySelector(sel);
-      if (submitBtn) break;
-    }
+    const userField = findFirst(detector.selectors.username);
+    const passField = findFirst(detector.selectors.password);
+    const submitBtn = findFirst(detector.selectors.submit);
 
     if (!userField || !passField) {
       console.log(`[Auto-Login Content] ${vendor} login fields not found`);
@@ -246,24 +230,9 @@
     const detector = DETECTORS[vendor];
 
     // Find fields using vendor-specific selectors
-    let userField = null;
-    let passField = null;
-    let submitBtn = null;
-
-    for (const sel of detector.selectors.username) {
-      userField = document.querySelector(sel);
-      if (userField) break;
-    }
-
-    for (const sel of detector.selectors.password) {
-      passField = document.querySelector(sel);
-      if (passField) break;
-    }
-
-    for (const sel of detector.selectors.submit) {
-      submitBtn = document.querySelector(sel);
-      if (submitBtn) break;
-    }
+    const userField = findFirst(detector.selectors.username);
+    const passField = findFirst(detector.selectors.password);
+    const submitBtn = findFirst(detector.selectors.submit);
 
     if (!userField || !passField || !submitBtn) {
       captureRetries++;
@@ -276,6 +245,7 @@
       return;
     }
 
+    captureRetries = 0; // reset so a later re-entry can retry from scratch
     console.log(`[Auto-Login Content] Setting up ${vendor} credential capture listeners`);
 
     // Intercept form submission to capture credentials
@@ -412,7 +382,7 @@
       <div style="display:flex;align-items:center;gap:10px;">
         <div style="font-size:24px;">⚠️</div>
         <div>
-          <div style="font-weight:bold;color:#ff6666;">Auto-Login Failed: <span style="color:#ffaaaa;">${clusterName}</span></div>
+          <div style="font-weight:bold;color:#ff6666;">Auto-Login Failed: <span style="color:#ffaaaa;">${escapeHtml(clusterName)}</span></div>
           <div style="font-size:11px;color:#cc9999;">Saved password is incorrect. Auto-login disabled for this cluster.</div>
         </div>
       </div>
@@ -464,7 +434,7 @@
       <div style="display:flex;align-items:center;gap:10px;">
         <div style="font-size:24px;">⚠️</div>
         <div>
-          <div style="font-weight:bold;color:#ffaa66;">Cluster Not Found: <span style="color:#ffcc99;">${clusterName}</span></div>
+          <div style="font-weight:bold;color:#ffaa66;">Cluster Not Found: <span style="color:#ffcc99;">${escapeHtml(clusterName)}</span></div>
           <div style="font-size:11px;color:#ccaa88;">This cluster is not saved. Please add it in the extension popup to enable auto-login.</div>
         </div>
       </div>
@@ -505,7 +475,7 @@
           to { transform: translateX(0); opacity: 1; }
         }
       </style>
-      ✅ Auto-login re-enabled for "${clusterName}"
+      ✅ Auto-login re-enabled for "${escapeHtml(clusterName)}"
     `;
 
     document.body.appendChild(toast);
@@ -540,8 +510,8 @@
       <div style="display:flex;align-items:center;gap:10px;">
         <img src="${chrome.runtime.getURL('icon48.png')}" width="28" height="28" style="border-radius:50%;" />
         <div>
-          <div style="font-weight:bold;">${platformName} Auto-Login: <span style="color:#EE0000;">${clusterName}</span></div>
-          <div style="font-size:11px;color:#888;">User: ${user}</div>
+          <div style="font-weight:bold;">${platformName} Auto-Login: <span style="color:#EE0000;">${escapeHtml(clusterName)}</span></div>
+          <div style="font-size:11px;color:#888;">User: ${escapeHtml(user)}</div>
         </div>
       </div>
       <div style="display:flex;gap:8px;">
@@ -1231,7 +1201,7 @@
 
       let groupOptions = '<option value="">No Group</option>';
       existingGroups.forEach(group => {
-        groupOptions += `<option value="${group}">${group}</option>`;
+        groupOptions += `<option value="${escapeHtml(group)}">${escapeHtml(group)}</option>`;
       });
       groupOptions += '<option value="__new__">➕ Create New Group...</option>';
 
@@ -1287,28 +1257,28 @@
 
           <div style="margin-bottom:14px;">
             <label style="display:block;font-size:12px;color:#475569;font-weight:700;margin-bottom:6px;letter-spacing:0.2px;">Cluster Name</label>
-            <input id="os-save-name" type="text" value="${suggestedName}"
+            <input id="os-save-name" type="text" value="${escapeHtml(suggestedName)}"
               style="width:100%;background:#f8fafc;border:2px solid #e2e8f0;border-radius:10px;
                      padding:10px 14px;color:#1e293b;font-size:13px;box-sizing:border-box;font-weight:500;transition:all 0.2s;" />
           </div>
 
           <div style="margin-bottom:14px;">
             <label style="display:block;font-size:12px;color:#475569;font-weight:700;margin-bottom:6px;letter-spacing:0.2px;">Console URL</label>
-            <input id="os-save-url" type="text" value="${currentUrl}" readonly
+            <input id="os-save-url" type="text" value="${escapeHtml(currentUrl)}" readonly
               style="width:100%;background:#f1f5f9;border:2px solid #e2e8f0;border-radius:10px;
                      padding:10px 14px;color:#64748b;font-size:13px;box-sizing:border-box;font-weight:500;" />
           </div>
 
           <div style="margin-bottom:14px;">
             <label style="display:block;font-size:12px;color:#475569;font-weight:700;margin-bottom:6px;letter-spacing:0.2px;">Username</label>
-            <input id="os-save-user" type="text" placeholder="Enter username" value="${capturedUsername}"
+            <input id="os-save-user" type="text" placeholder="Enter username" value="${escapeHtml(capturedUsername)}"
               style="width:100%;background:#f8fafc;border:2px solid #e2e8f0;border-radius:10px;
                      padding:10px 14px;color:#1e293b;font-size:13px;box-sizing:border-box;font-weight:500;transition:all 0.2s;" />
           </div>
 
           <div style="margin-bottom:14px;">
             <label style="display:block;font-size:12px;color:#475569;font-weight:700;margin-bottom:6px;letter-spacing:0.2px;">Password</label>
-            <input id="os-save-password" type="password" placeholder="Enter password" value="${capturedPassword}"
+            <input id="os-save-password" type="password" placeholder="Enter password" value="${escapeHtml(capturedPassword)}"
               style="width:100%;background:#f8fafc;border:2px solid #e2e8f0;border-radius:10px;
                      padding:10px 14px;color:#1e293b;font-size:13px;box-sizing:border-box;font-weight:500;transition:all 0.2s;" />
           </div>
@@ -1543,17 +1513,6 @@
         });
       });
 
-      // Close on overlay click (not form click)
-      overlay.addEventListener('click', (e) => {
-        if (e.target === overlay) {
-          // Clear captured credentials from session
-          safeSessionRemove('os-captured-username');
-          safeSessionRemove('os-captured-password');
-          safeSessionRemove('os-captured-url');
-
-          overlay.remove();
-        }
-      });
     });
   }
 
@@ -1571,7 +1530,7 @@
       font-weight: bold;
     `;
 
-    banner.innerHTML = `✅ Cluster "${clusterName}" saved successfully!`;
+    banner.innerHTML = `✅ Cluster "${escapeHtml(clusterName)}" saved successfully!`;
     document.body.appendChild(banner);
 
     setTimeout(() => {
@@ -1708,7 +1667,7 @@
   }, 2000);
 
   if (typeof module !== 'undefined' && module.exports) {
-    module.exports = { DETECTORS, matchVSphereCluster };
+    module.exports = { DETECTORS, matchVSphereCluster, escapeHtml };
   }
 
 })();
