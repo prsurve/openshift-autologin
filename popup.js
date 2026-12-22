@@ -12,6 +12,15 @@
  */
 async function corsFetch(url, options = {}) {
   return new Promise((resolve, reject) => {
+    // Guard against the MV3 service worker being torn down mid-request: without
+    // a timeout the callback may never fire and the caller awaits forever.
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      reject(new Error('corsFetch timed out (background worker unavailable?)'));
+    }, 30000);
+
     chrome.runtime.sendMessage(
       {
         action: 'corsFetch',
@@ -19,13 +28,17 @@ async function corsFetch(url, options = {}) {
         options: options
       },
       (response) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+
         if (chrome.runtime.lastError) {
           reject(new Error(chrome.runtime.lastError.message));
           return;
         }
 
-        if (response.error) {
-          reject(new Error(response.error));
+        if (!response || response.error) {
+          reject(new Error((response && response.error) || 'No response from background worker'));
           return;
         }
 
@@ -514,11 +527,11 @@ function shareCluster(cluster) {
           ${escapeHtml(cluster.url)}
         </div>
         <label style="display:flex;align-items:center;gap:8px;cursor:pointer;">
-          <input type="checkbox" id="share-single-password" checked style="cursor:pointer;" />
+          <input type="checkbox" id="share-single-password" style="cursor:pointer;" />
           <span style="font-size:12px;color:#eee;">Include password in share link</span>
         </label>
         <div style="font-size:9px;color:#666;margin-left:24px;margin-top:4px;">
-          ⚠️ Uncheck for better security (recommended)
+          🔒 If checked, you'll set a passphrase to encrypt the link
         </div>
       </div>
 
@@ -540,8 +553,18 @@ function shareCluster(cluster) {
   document.body.appendChild(modal);
 
   // Confirm share
-  document.getElementById('confirm-share-single-btn').addEventListener('click', () => {
+  document.getElementById('confirm-share-single-btn').addEventListener('click', async () => {
     const includePassword = document.getElementById('share-single-password').checked;
+
+    // If embedding the password, require a passphrase to encrypt the link.
+    let passphrase = null;
+    if (includePassword) {
+      passphrase = promptSharePassphrase();
+      if (!passphrase) {
+        showStatus('error', 'Share cancelled — a passphrase is required to include the password');
+        return;
+      }
+    }
     modal.remove();
 
     // Create export data for single cluster
@@ -564,10 +587,7 @@ function shareCluster(cluster) {
     if (cluster.role) exportData.clusters[0].role = cluster.role;
     if (cluster.kubeconfigUrl) exportData.clusters[0].kubeconfigUrl = cluster.kubeconfigUrl;
 
-    // Encode to base64
-    const jsonStr = JSON.stringify(exportData);
-    const base64 = btoa(unescape(encodeURIComponent(jsonStr)));
-    const shareLink = `osac://import/${base64}`;
+    const shareLink = await buildShareLink(exportData, includePassword, passphrase);
 
     // Show share link modal
     showShareLinkModal(shareLink, 1, includePassword);
@@ -981,11 +1001,11 @@ function loadClusters() {
                   📦 ${group.clusters.length} cluster${group.clusters.length !== 1 ? 's' : ''} will be shared
                 </div>
                 <label style="display:flex;align-items:center;gap:10px;cursor:pointer;">
-                  <input type="checkbox" id="share-group-passwords" checked style="cursor:pointer;width:18px;height:18px;accent-color:#DC2626;" />
+                  <input type="checkbox" id="share-group-passwords" style="cursor:pointer;width:18px;height:18px;accent-color:#DC2626;" />
                   <span style="font-size:13px;color:#1e293b;font-weight:500;">Include passwords in share link</span>
                 </label>
                 <div style="font-size:11px;color:#64748b;margin-left:28px;margin-top:6px;">
-                  ⚠️ Uncheck for better security (recommended)
+                  🔒 If checked, you'll set a passphrase to encrypt the link
                 </div>
               </div>
 
@@ -1057,8 +1077,17 @@ function loadClusters() {
         });
 
         // Confirm share
-        confirmBtn.addEventListener('click', () => {
+        confirmBtn.addEventListener('click', async () => {
           const includePasswords = document.getElementById('share-group-passwords').checked;
+
+          let passphrase = null;
+          if (includePasswords) {
+            passphrase = promptSharePassphrase();
+            if (!passphrase) {
+              showStatus('error', 'Share cancelled — a passphrase is required to include passwords');
+              return;
+            }
+          }
           modal.remove();
 
           // Create export data for this group
@@ -1085,10 +1114,7 @@ function loadClusters() {
             })
           };
 
-          // Encode to base64
-          const jsonStr = JSON.stringify(exportData);
-          const base64 = btoa(unescape(encodeURIComponent(jsonStr)));
-          const shareLink = `osac://import/${base64}`;
+          const shareLink = await buildShareLink(exportData, includePasswords, passphrase);
 
           // Show share link modal
           showShareLinkModal(shareLink, group.clusters.length, includePasswords);
@@ -1759,7 +1785,89 @@ function showStatus(type, message) {
 }
 
 function escapeHtml(str) {
-  return str.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+  // Coerce non-strings (null/undefined/number/bool) so a cluster missing a
+  // field can't throw and abort a whole render / modal / import preview.
+  return String(str ?? '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+}
+
+// ── Share-link encoding (passphrase-encrypted) ─────────
+// When passwords are included, the payload is encrypted with a user-supplied
+// passphrase via AES-GCM + PBKDF2 so the link is useless to anyone without the
+// key. When passwords are excluded, the payload is plain base64 (no secrets),
+// which also stays backward-compatible with older `osac://import/<base64>` links.
+function bytesToBase64(bytes) {
+  let bin = '';
+  for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+  return btoa(bin);
+}
+function base64ToBytes(b64) {
+  const bin = atob(b64);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  return bytes;
+}
+async function deriveShareKey(passphrase, salt) {
+  const keyMaterial = await crypto.subtle.importKey(
+    'raw', new TextEncoder().encode(passphrase), 'PBKDF2', false, ['deriveKey']);
+  return crypto.subtle.deriveKey(
+    { name: 'PBKDF2', salt, iterations: 200000, hash: 'SHA-256' },
+    keyMaterial, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
+}
+async function buildShareLink(exportData, includePasswords, passphrase) {
+  const jsonStr = JSON.stringify(exportData);
+  if (includePasswords) {
+    const salt = crypto.getRandomValues(new Uint8Array(16));
+    const iv = crypto.getRandomValues(new Uint8Array(12));
+    const key = await deriveShareKey(passphrase, salt);
+    const ct = new Uint8Array(await crypto.subtle.encrypt(
+      { name: 'AES-GCM', iv }, key, new TextEncoder().encode(jsonStr)));
+    const payload = new Uint8Array(salt.length + iv.length + ct.length);
+    payload.set(salt, 0);
+    payload.set(iv, salt.length);
+    payload.set(ct, salt.length + iv.length);
+    return `osac://import/enc:${bytesToBase64(payload)}`;
+  }
+  const base64 = btoa(unescape(encodeURIComponent(jsonStr)));
+  return `osac://import/${base64}`;
+}
+async function decodeSharePayload(payload) {
+  if (payload.startsWith('enc:')) {
+    const passphrase = prompt('🔒 This link is encrypted. Enter the passphrase to import:');
+    if (!passphrase) throw new Error('Passphrase required for encrypted link');
+    const bytes = base64ToBytes(payload.slice(4));
+    const salt = bytes.slice(0, 16);
+    const iv = bytes.slice(16, 28);
+    const ct = bytes.slice(28);
+    const key = await deriveShareKey(passphrase, salt);
+    let pt;
+    try {
+      pt = await crypto.subtle.decrypt({ name: 'AES-GCM', iv }, key, ct);
+    } catch {
+      throw new Error('Wrong passphrase or corrupted link');
+    }
+    return new TextDecoder().decode(pt);
+  }
+  return decodeURIComponent(escape(atob(payload)));
+}
+// Prompt for a passphrase when a share will include passwords. Returns the
+// passphrase, or null if the user cancelled (caller should abort the share).
+function promptSharePassphrase() {
+  const p = prompt('🔒 Set a passphrase to encrypt the passwords in this link.\nThe recipient must enter the same passphrase to import.');
+  return (p && p.trim()) ? p : null;
+}
+
+// Best-effort: after copying a secret (password / share link), clear the OS
+// clipboard once the delay passes — but only if it still holds exactly what we
+// copied, so we never clobber something the user copied afterwards. Degrades to
+// a no-op where clipboard read isn't permitted.
+function scheduleClipboardClear(value, ms = 45000) {
+  if (!value) return;
+  setTimeout(async () => {
+    try {
+      const current = await navigator.clipboard.readText();
+      if (current === value) await navigator.clipboard.writeText('');
+    } catch { /* clipboard read unavailable — leave it be rather than clobber */ }
+  }, ms);
 }
 
 // ── Add cluster form ──────────────────────────────────
@@ -1773,22 +1881,27 @@ function saveFormState() {
     const nameField = document.getElementById('f-name');
     const urlField = document.getElementById('f-url');
     const userField = document.getElementById('f-user');
-    const passwordField = document.getElementById('f-password');
     const typeField = document.getElementById('f-type');
     const roleField = document.getElementById('f-role');
     const groupField = document.getElementById('f-group');
+    const tagsField = document.getElementById('f-tags');
+    const notesField = document.getElementById('f-notes');
 
     if (!addForm || !nameField) return; // Safety check
 
+    // NOTE: the password is intentionally NOT persisted. Autosave survives the
+    // popup closing (including dismissal by clicking away), so storing the
+    // password here would leave a plaintext secret in chrome.storage.local.
     const formState = {
       isOpen: addForm.style.display === 'block',
       name: nameField.value,
       url: urlField.value,
       user: userField.value,
-      password: passwordField.value,
       type: typeField.value,
       role: roleField.value,
       group: groupField.value,
+      tags: tagsField ? tagsField.value : '',
+      notes: notesField ? notesField.value : '',
     };
     safeStorageSet({ formState });
   }, 300); // Debounce 300ms
@@ -1799,14 +1912,17 @@ function restoreFormState() {
   chrome.storage.local.get('formState', ({ formState }) => {
     if (!formState) return;
 
-    // Restore field values
+    // Restore field values (password is never persisted — see saveFormState)
     if (formState.name) document.getElementById('f-name').value = formState.name;
     if (formState.url) document.getElementById('f-url').value = formState.url;
     if (formState.user) document.getElementById('f-user').value = formState.user;
-    if (formState.password) document.getElementById('f-password').value = formState.password;
     if (formState.type) document.getElementById('f-type').value = formState.type;
     if (formState.role) document.getElementById('f-role').value = formState.role;
     if (formState.group) document.getElementById('f-group').value = formState.group;
+    const tagsEl = document.getElementById('f-tags');
+    const notesEl = document.getElementById('f-notes');
+    if (tagsEl && formState.tags) tagsEl.value = formState.tags;
+    if (notesEl && formState.notes) notesEl.value = formState.notes;
 
     // Restore form visibility
     if (formState.isOpen) {
@@ -1826,8 +1942,10 @@ function clearFormState() {
 
 // Auto-save form state on input changes
 function setupFormAutosave() {
-  ['f-name', 'f-url', 'f-user', 'f-password', 'f-type', 'f-role', 'f-group'].forEach(id => {
+  // f-password is intentionally excluded — its value is never persisted.
+  ['f-name', 'f-url', 'f-user', 'f-type', 'f-role', 'f-group', 'f-tags', 'f-notes'].forEach(id => {
     const field = document.getElementById(id);
+    if (!field) return;
     field.addEventListener('input', saveFormState);
     field.addEventListener('change', saveFormState);
   });
@@ -1921,24 +2039,24 @@ if (jenkinsImportBtn) {
 // Quick import from link button
 const quickImportBtn = document.getElementById('quick-import-btn');
 if (quickImportBtn) {
-  quickImportBtn.addEventListener('click', () => {
+  quickImportBtn.addEventListener('click', async () => {
     const link = prompt('📥 Paste shareable link:', 'osac://import/');
 
     if (!link || !link.trim()) {
       return;
     }
 
-    // Extract base64 from link
-    let base64;
+    // Extract payload from link
+    let payload;
     if (link.startsWith('osac://import/')) {
-      base64 = link.substring('osac://import/'.length);
+      payload = link.substring('osac://import/'.length);
     } else {
-      base64 = link;
+      payload = link;
     }
 
     try {
-      // Decode base64
-      const jsonStr = decodeURIComponent(escape(atob(base64)));
+      // Decode (handles encrypted "enc:" links and legacy plain base64)
+      const jsonStr = await decodeSharePayload(payload);
       const importData = JSON.parse(jsonStr);
 
       if (!importData.clusters || !Array.isArray(importData.clusters)) {
@@ -1985,7 +2103,7 @@ if (quickImportBtn) {
 
     } catch (err) {
       console.error('Import error:', err);
-      alert('Failed to import: Invalid share link format');
+      alert('Failed to import: ' + (err && err.message ? err.message : 'Invalid share link format'));
     }
   });
 }
@@ -2356,36 +2474,52 @@ document.getElementById('deselect-all-filtered-btn').addEventListener('click', (
 });
 
 // Clear browser data for deleted cluster URLs
+// Clear only cookies scoped to THIS exact host (not the whole registrable
+// domain). chrome.browsingData.remove({origins:[...]}, {cookies:true}) deletes
+// cookies for the entire registrable domain, which would log the user out of
+// sibling clusters and unrelated sites sharing the base domain. getAll({domain})
+// already excludes parent-domain cookies; we further keep only host-exact ones.
+async function clearHostCookies(hostname) {
+  let removed = 0;
+  const cookies = await chrome.cookies.getAll({ domain: hostname });
+  for (const c of cookies) {
+    const cookieHost = c.domain.replace(/^\./, '');
+    if (cookieHost !== hostname) continue; // skip subdomain/parent-shared cookies
+    const scheme = c.secure ? 'https' : 'http';
+    const url = `${scheme}://${hostname}${c.path}`;
+    try {
+      await chrome.cookies.remove({ url, name: c.name, storeId: c.storeId });
+      removed++;
+    } catch { /* ignore individual cookie removal errors */ }
+  }
+  return removed;
+}
+
 async function clearClusterBrowserData(urls) {
   if (!urls || urls.length === 0) return;
 
   try {
-    // Extract origins from URLs
-    const origins = urls.map(url => {
+    console.log(`[Clear Cache] Clearing browser data for ${urls.length} cluster(s)`);
+
+    for (const url of urls) {
+      let hostname, origin;
       try {
-        const urlObj = new URL(url);
-        return urlObj.origin;
+        const u = new URL(url);
+        hostname = u.hostname;
+        origin = u.origin;
       } catch {
-        return null;
+        continue;
       }
-    }).filter(Boolean);
 
-    if (origins.length === 0) return;
+      // Cookies: per exact host only, so sibling clusters keep their sessions.
+      const removed = await clearHostCookies(hostname);
 
-    console.log(`[Clear Cache] Clearing browser data for ${origins.length} origin(s)`);
-
-    // Clear cache, cookies, and local storage for each origin
-    for (const origin of origins) {
+      // cache / localStorage / serviceWorkers are genuinely per-origin.
       await chrome.browsingData.remove(
         { origins: [origin] },
-        {
-          cache: true,
-          cookies: true,
-          localStorage: true,
-          serviceWorkers: true
-        }
+        { cache: true, localStorage: true, serviceWorkers: true }
       );
-      console.log(`[Clear Cache] Cleared data for ${origin}`);
+      console.log(`[Clear Cache] Cleared ${removed} cookie(s) + cache for ${hostname}`);
     }
 
     console.log('[Clear Cache] Successfully cleared browser data for all deleted clusters');
@@ -2748,7 +2882,16 @@ if (generateShareLinkBtn) {
     const includePasswords = document.getElementById('share-include-passwords').checked;
     const urlsToShare = Array.from(checkboxes).map(cb => cb.dataset.clusterUrl);
 
-    chrome.storage.local.get('clusters', ({ clusters = [] }) => {
+    let passphrase = null;
+    if (includePasswords) {
+      passphrase = promptSharePassphrase();
+      if (!passphrase) {
+        showStatus('error', 'Share cancelled — a passphrase is required to include passwords');
+        return;
+      }
+    }
+
+    chrome.storage.local.get('clusters', async ({ clusters = [] }) => {
       const toShare = clusters.filter(c => urlsToShare.includes(c.url));
 
       // Create export data
@@ -2775,10 +2918,7 @@ if (generateShareLinkBtn) {
         })
       };
 
-      // Encode to base64
-      const jsonStr = JSON.stringify(exportData);
-      const base64 = btoa(unescape(encodeURIComponent(jsonStr)));
-      const shareLink = `osac://import/${base64}`;
+      const shareLink = await buildShareLink(exportData, includePasswords, passphrase);
 
       // Show modal with link
       showShareLinkModal(shareLink, toShare.length, includePasswords);
@@ -2846,6 +2986,7 @@ function showShareLinkModal(link, count, includePasswords) {
     const textarea = document.getElementById('share-link-text');
     textarea.select();
     document.execCommand('copy');
+    scheduleClipboardClear(textarea.value);
 
     const btn = document.getElementById('copy-share-link-btn');
     const originalText = btn.textContent;
@@ -2883,9 +3024,11 @@ function downloadKubeconfig(cluster) {
     const url = URL.createObjectURL(blob);
 
     // Create a temporary download link
+    // Sanitize the (possibly imported/untrusted) cluster name for a filename.
+    const safeName = String(cluster.name || 'cluster').replace(/[^a-zA-Z0-9._-]+/g, '_').slice(0, 64) || 'cluster';
     const a = document.createElement('a');
     a.href = url;
-    a.download = `kubeconfig-${cluster.name}.yaml`;
+    a.download = `kubeconfig-${safeName}.yaml`;
     document.body.appendChild(a);
     a.click();
 
@@ -2904,6 +3047,19 @@ function downloadKubeconfig(cluster) {
 function openKubeconfigUrl(cluster) {
   if (!cluster.kubeconfigUrl) {
     showStatus('error', '❌ No kubeconfig URL available for this cluster');
+    return;
+  }
+
+  // Only open http(s) URLs — reject data:/file:/javascript: etc. that an
+  // imported (untrusted) cluster could carry as a phishing target.
+  try {
+    const scheme = new URL(cluster.kubeconfigUrl).protocol;
+    if (scheme !== 'https:' && scheme !== 'http:') {
+      showStatus('error', `❌ Refusing to open unsafe kubeconfig URL (${scheme})`);
+      return;
+    }
+  } catch {
+    showStatus('error', '❌ Invalid kubeconfig URL');
     return;
   }
 
@@ -3056,6 +3212,7 @@ function showPasswordModal(cluster) {
     field.select();
     document.execCommand('copy');
     field.type = 'password';
+    scheduleClipboardClear(field.value);
 
     const btn = document.getElementById('copy-password-btn');
     const originalText = btn.textContent;
@@ -3105,7 +3262,7 @@ function showPasswordModal(cluster) {
 // Import from share link
 const importShareLinkBtn = document.getElementById('import-share-link-btn');
 if (importShareLinkBtn) {
-  importShareLinkBtn.addEventListener('click', () => {
+  importShareLinkBtn.addEventListener('click', async () => {
     const input = document.getElementById('import-share-link-input');
     const link = input.value.trim();
 
@@ -3114,17 +3271,17 @@ if (importShareLinkBtn) {
       return;
     }
 
-    // Extract base64 from link
-    let base64;
+    // Extract payload from link
+    let payload;
     if (link.startsWith('osac://import/')) {
-      base64 = link.substring('osac://import/'.length);
+      payload = link.substring('osac://import/'.length);
     } else {
-      base64 = link;
+      payload = link;
     }
 
     try {
-      // Decode base64
-      const jsonStr = decodeURIComponent(escape(atob(base64)));
+      // Decode (handles encrypted "enc:" links and legacy plain base64)
+      const jsonStr = await decodeSharePayload(payload);
       const importData = JSON.parse(jsonStr);
 
       if (!importData.clusters || !Array.isArray(importData.clusters)) {
@@ -3172,7 +3329,7 @@ if (importShareLinkBtn) {
 
     } catch (err) {
       console.error('Import error:', err);
-      alert('Failed to import: Invalid share link format');
+      alert('Failed to import: ' + (err && err.message ? err.message : 'Invalid share link format'));
     }
   });
 }
@@ -3840,12 +3997,27 @@ document.getElementById('fetch-jenkins-btn').addEventListener('click', async () 
   debugText.textContent = '';
   debugOutput.style.display = 'none';
 
+  // Redact likely-secret values before they reach the on-screen panel or the
+  // console. Jenkins params/env/CLUSTERS_CONFIGURATION routinely carry
+  // passwords/tokens; `key = value` and `"password":"..."` shapes get masked.
+  const redactSecrets = (msg) => {
+    return String(msg)
+      // KEY = value / KEY: value where KEY looks secret
+      .replace(/((?:pass(?:word|wd)?|pwd|secret|token|api[_-]?key|credential)[^\s=:]*)(\s*[:=]\s*)(\S+)/gi,
+        (_m, k, sep) => `${k}${sep}***`)
+      // "password": "value" in JSON-ish text
+      .replace(/("(?:password|passwd|pwd|secret|token|apiKey|api_key|credential)"\s*:\s*)"[^"]*"/gi,
+        '$1"***"');
+  };
   const debugLog = (msg) => {
+    const safe = redactSecrets(msg);
     if (debugMode) {
-      debugText.textContent += msg + '\n';
+      debugText.textContent += safe + '\n';
       debugOutput.style.display = 'block';
     }
-    console.log(msg);
+    // Only emit to the console when the user has opted into debug mode; never
+    // dump (even redacted) import internals on a normal run.
+    if (debugMode) console.log(safe);
   };
 
   if (!jenkinsUrl) {
@@ -5511,5 +5683,6 @@ if (typeof module !== 'undefined' && module.exports) {
     escapeHtml, extractBaseDomain, groupClusters, getLoginTooltip,
     parseJSON, parseYAML, parseEnv, isOpenShiftClusterURL,
     parseJenkinsConsoleOutput,
+    buildShareLink, decodeSharePayload,
   };
 }

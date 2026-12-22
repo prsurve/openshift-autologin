@@ -59,13 +59,38 @@ function migrateToV24() {
 
 chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
   if (request.action === 'corsFetch') {
-    // Make a CORS-free fetch request from the background worker
+    // Only accept calls originating from this extension's own pages/content
+    // scripts — never treat the worker as a general-purpose proxy.
+    if (!sender || sender.id !== chrome.runtime.id) {
+      sendResponse({ ok: false, error: 'Unauthorized sender' });
+      return false;
+    }
+
     const { url, options } = request;
 
-    console.log(`[Background] CORS-free fetch: ${url}`);
+    // Restrict to http(s) URLs. Blocks file:, data:, chrome:, etc. being
+    // fetched with the extension's host permissions.
+    let parsed;
+    try {
+      parsed = new URL(url);
+    } catch {
+      sendResponse({ ok: false, error: 'Invalid URL' });
+      return false;
+    }
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+      sendResponse({ ok: false, error: `Blocked URL scheme: ${parsed.protocol}` });
+      return false;
+    }
 
-    fetch(url, options)
+    console.log(`[Background] CORS-free fetch: ${parsed.origin}${parsed.pathname}`);
+
+    // Abort the fetch if it hangs, so the caller's promise can't wait forever.
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 30000);
+
+    fetch(url, { ...options, signal: controller.signal })
       .then(async response => {
+        clearTimeout(timer);
         // Read the response body
         const text = await response.text();
 
@@ -79,7 +104,8 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
         });
       })
       .catch(error => {
-        console.error(`[Background] Fetch error for ${url}:`, error);
+        clearTimeout(timer);
+        console.error(`[Background] Fetch error for ${parsed.origin}:`, error);
         sendResponse({
           ok: false,
           error: error.message
