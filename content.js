@@ -315,11 +315,34 @@
     });
   }
 
+  // ── Wait for login fields to render, then fill ────────
+  // Detection can succeed via title/URL before the form inputs are
+  // mounted (React/Angular pages). A single fillCredentials() call then
+  // silently fails. Poll briefly so a slow-rendering form still gets filled.
+  function fillWhenReady(user, password, vendor = 'openshift') {
+    const detector = DETECTORS[vendor];
+    let attempts = 0;
+    const tryFill = () => {
+      const ready = findFirst(detector.selectors.username) &&
+                    findFirst(detector.selectors.password);
+      if (ready) {
+        fillCredentials(user, password, vendor);
+        return;
+      }
+      if (++attempts <= 40) { // ~12s
+        setTimeout(tryFill, 300);
+      } else {
+        console.log(`[Auto-Login Content] ${vendor} fields never appeared, giving up`);
+      }
+    };
+    tryFill();
+  }
+
   // ── Handle IDP selection screen then fill ─────────────
   function handleIdpAndFill(user, password, vendor = 'openshift') {
     // vSphere typically doesn't have IDP selection - fill directly
     if (vendor === 'vsphere') {
-      fillCredentials(user, password, 'vsphere');
+      fillWhenReady(user, password, 'vsphere');
       return;
     }
 
@@ -348,8 +371,8 @@
         if (attempts > 40) clearInterval(iv); // give up after ~12s
       }, 300);
     } else {
-      // Already on the login form directly
-      fillCredentials(user, password, vendor);
+      // Already on the login form directly (wait in case fields are still rendering)
+      fillWhenReady(user, password, vendor);
     }
   }
 
@@ -905,15 +928,30 @@
       // Check if auto-login was blocked due to missing cluster
       const blockedDomain = safeSessionGet('os-autologin-blocked-missing-cluster');
       if (blockedDomain) {
-        console.log('[Auto-Login Content] ⛔ Auto-login blocked - redirect points to unsaved cluster');
-        console.log('[Auto-Login Content] Missing cluster apps domain:', blockedDomain);
-        console.log('[Auto-Login Content] Please add this cluster to enable auto-login');
+        // The flag may be stale: the user may have added the cluster AFTER it was
+        // set (same tab/session). Re-check current clusters before giving up, so
+        // adding credentials and reloading works without opening a fresh tab.
+        const nowSaved = clusters.some(c => {
+          try {
+            const clusterParts = new URL(c.url).hostname.split('.');
+            const idx = clusterParts.findIndex(p => p === 'apps');
+            return idx >= 0 && clusterParts.slice(idx).join('.') === blockedDomain;
+          } catch { return false; }
+        });
 
-        // Show a helpful banner
-        showMissingClusterBanner(blockedDomain);
+        if (nowSaved) {
+          console.log('[Auto-Login Content] ✅ Previously-missing cluster is now saved, clearing block flag');
+          safeSessionRemove('os-autologin-blocked-missing-cluster');
+          // fall through to normal matching below
+        } else {
+          console.log('[Auto-Login Content] ⛔ Auto-login blocked - redirect points to unsaved cluster');
+          console.log('[Auto-Login Content] Missing cluster apps domain:', blockedDomain);
+          console.log('[Auto-Login Content] Please add this cluster to enable auto-login');
 
-        // Don't clear the flag - keep it for this session to prevent retries
-        return;
+          // Show a helpful banner
+          showMissingClusterBanner(blockedDomain);
+          return;
+        }
       }
 
       const cluster = matchCluster(clusters);
