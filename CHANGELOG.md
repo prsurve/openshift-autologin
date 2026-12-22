@@ -1,5 +1,33 @@
 # Release Notes
 
+## v3.4.0 - Auto-Login Reliability, Security Hardening & Import Robustness
+
+**Auto-Login Reliability:**
+- 🐛 Fill login fields once they render instead of assuming they exist — fixes intermittent "autologin did nothing" on slow-rendering OAuth pages (#34)
+- 🐛 Re-check saved clusters when a prior "Cluster Not Found" block flag is set, so adding credentials and reloading works without a fresh tab (#34)
+- 🔒 Prevent wrong-cluster credential autofill on shared OAuth servers — `redirect_uri` is now authoritative over a stale per-origin source (#35)
+- 🐛 Stop auto-login flapping: re-enable only after a confirmed console return, not on every manual submit (#35)
+- 🐛 Popup login no longer leaves the button stuck on "Logging in…"; all auth-failure reasons are caught (#36)
+- 🐛 Detect SSL certificate interstitials on https URLs so self-signed clusters show the "Proceed" guidance instead of hanging; guard against double-submit; exact-hostname success matching (#38)
+
+**Security:**
+- 🔒 **Encrypted share links** - Password-bearing share links are now encrypted with a user-supplied passphrase (AES-GCM + PBKDF2) instead of reversible base64, and the "include password" option defaults **off** (#37)
+- 🔒 **Per-host cookie clearing** - Clearing a cluster's cookies no longer wipes the entire registrable domain (which logged you out of sibling clusters and unrelated sites); adds the `cookies` permission (#37)
+- 🔒 **No secret logging** - Jenkins import no longer dumps passwords/tokens to the console; debug output is gated and redacted (#37)
+- 🔒 **`corsFetch` hardening** - Background proxy validates the sender and URL scheme and times out; the popup side can no longer hang on a torn-down worker (#37)
+- 🔒 Open only http(s) kubeconfig URLs; clear copied passwords/links from the clipboard after a delay (#37)
+
+**Bug Fixes:**
+- 🐛 **Robust imports** - YAML keeps interior quotes in passwords, accepts list items regardless of key order, and strips inline comments; single-object JSON imports correctly; `.env` supports more credential aliases; UTF-8 BOM handled; re-import refreshes stale credentials (#40)
+- 🐛 **Correct cluster targeting** - Group drag-reorder re-renders so later edit/delete/login act on the right cluster; pin/delete/move/edit re-read storage and match by identity to avoid lost updates; drag off-by-one and a cross-group drop bug fixed (#41)
+- 🐛 `escapeHtml` no longer throws on missing fields, which previously aborted whole renders, the credentials modal, and the import preview (#37)
+- 🐛 Add-form autosave no longer persists the password in plaintext (#37)
+
+**Internal:**
+- ✅ Test suite expanded 113 → 136 (share encryption, host matching, parser regressions, cluster-identity lookup)
+
+---
+
 ## v3.3.1 - Security & Stability Fixes
 
 **Security:**
