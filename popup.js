@@ -256,6 +256,18 @@ function groupClusters(clusters) {
   return result;
 }
 
+// Locate a cluster in a freshly-read array by stable identity rather than a
+// captured index. Render closures capture the array+index at render time; if
+// storage changed since (a drag reorder, another handler), that index now points
+// at the wrong cluster. Match on url+user+name, then looser fallbacks.
+function findClusterIndex(list, ref) {
+  if (!ref) return -1;
+  let i = list.findIndex(c => c.url === ref.url && c.user === ref.user && c.name === ref.name);
+  if (i === -1) i = list.findIndex(c => c.url === ref.url && c.user === ref.user);
+  if (i === -1) i = list.findIndex(c => c.url === ref.url);
+  return i;
+}
+
 // ── Render a single cluster card ──────────────────────
 function renderClusterCard(cluster, index, clusters) {
   const div = document.createElement('div');
@@ -350,10 +362,16 @@ function renderClusterCard(cluster, index, clusters) {
 
   // Pin button event
   div.querySelector('.btn-pin').addEventListener('click', () => {
-    clusters[index].pinned = !clusters[index].pinned;
-    chrome.storage.local.set({ clusters }, () => {
-      loadClusters();
-      showStatus('success', clusters[index].pinned ? `⭐ ${cluster.name} pinned` : `✅ ${cluster.name} unpinned`);
+    // Re-read storage and locate by identity so a stale captured index can't
+    // pin the wrong cluster or clobber an intervening change.
+    chrome.storage.local.get('clusters', ({ clusters: fresh = [] }) => {
+      const i = findClusterIndex(fresh, cluster);
+      if (i === -1) return loadClusters();
+      fresh[i].pinned = !fresh[i].pinned;
+      chrome.storage.local.set({ clusters: fresh }, () => {
+        loadClusters();
+        showStatus('success', fresh[i].pinned ? `⭐ ${cluster.name} pinned` : `✅ ${cluster.name} unpinned`);
+      });
     });
   });
 
@@ -390,8 +408,14 @@ function renderClusterCard(cluster, index, clusters) {
       } else if (action === 'edit') {
         editCluster(index, cluster, clusters);
       } else if (action === 'delete') {
-        clusters.splice(index, 1);
-        chrome.storage.local.set({ clusters }, loadClusters);
+        // Re-read + locate by identity so a stale index can't delete the wrong
+        // cluster or revert an intervening reorder.
+        chrome.storage.local.get('clusters', ({ clusters: fresh = [] }) => {
+          const i = findClusterIndex(fresh, cluster);
+          if (i === -1) return loadClusters();
+          fresh.splice(i, 1);
+          chrome.storage.local.set({ clusters: fresh }, loadClusters);
+        });
       }
     });
   });
@@ -454,22 +478,28 @@ function showMoveToGroupMenu(button, cluster, index, clusters, allGroups) {
       const action = item.dataset.action;
       const groupName = item.dataset.group;
 
-      if (action === 'remove-group') {
-        // Remove from group
-        delete clusters[index].group;
-        chrome.storage.local.set({ clusters }, () => {
-          loadClusters();
-          showStatus('success', `✅ ${cluster.name} removed from group`);
+      // Re-read storage and locate by identity before mutating, so a stale
+      // captured index can't move/clear the group on the wrong cluster.
+      const applyGroup = (mutate, successMsg) => {
+        chrome.storage.local.get('clusters', ({ clusters: fresh = [] }) => {
+          const i = findClusterIndex(fresh, cluster);
+          if (i === -1) return loadClusters();
+          mutate(fresh[i]);
+          chrome.storage.local.set({ clusters: fresh }, () => {
+            loadClusters();
+            showStatus('success', successMsg);
+          });
         });
+      };
+
+      if (action === 'remove-group') {
+        applyGroup((c) => { delete c.group; }, `✅ ${cluster.name} removed from group`);
       } else if (action === 'new-group') {
         // Prompt for new group name
         const newGroupName = prompt('Enter new group name:', '');
         if (newGroupName && newGroupName.trim()) {
-          clusters[index].group = newGroupName.trim();
-          chrome.storage.local.set({ clusters }, () => {
-            loadClusters();
-            showStatus('success', `✅ ${cluster.name} moved to group "${newGroupName.trim()}"`);
-          });
+          const g = newGroupName.trim();
+          applyGroup((c) => { c.group = g; }, `✅ ${cluster.name} moved to group "${g}"`);
         }
       } else if (action === 'share-cluster') {
         // Share single cluster
@@ -477,12 +507,7 @@ function showMoveToGroupMenu(button, cluster, index, clusters, allGroups) {
         shareCluster(cluster);
         return;
       } else if (groupName) {
-        // Move to existing group
-        clusters[index].group = groupName;
-        chrome.storage.local.set({ clusters }, () => {
-          loadClusters();
-          showStatus('success', `✅ ${cluster.name} moved to group "${groupName}"`);
-        });
+        applyGroup((c) => { c.group = groupName; }, `✅ ${cluster.name} moved to group "${groupName}"`);
       }
 
       menu.remove();
@@ -607,7 +632,9 @@ function shareCluster(cluster) {
 }
 
 // ── Edit cluster ──────────────────────────────────────
-function editCluster(index, cluster, clusters) {
+// `_clusters` (the render-time array) is intentionally unused: the save handler
+// re-reads storage and locates the cluster by identity to avoid stale-index writes.
+function editCluster(index, cluster, _clusters) {
   // Hide add form if open
   document.getElementById('add-form').style.display = 'none';
   document.getElementById('add-btn').style.display = 'none';
@@ -779,32 +806,32 @@ function editCluster(index, cluster, clusters) {
     // Parse tags
     const tags = tagsInput ? tagsInput.split(',').map(t => t.trim()).filter(t => t.length > 0) : [];
 
-    // Update cluster (preserve existing fields like lastLogin, pinned)
-    clusters[index] = {
-      ...clusters[index],
-      name,
-      url,
-      user,
-      password,
-      type
-    };
-    if (role) clusters[index].role = role;
-    else delete clusters[index].role;
-    if (group) clusters[index].group = group;
-    else delete clusters[index].group;
-    if (tags.length > 0) clusters[index].tags = tags;
-    else delete clusters[index].tags;
-    if (notes) clusters[index].notes = notes;
-    else delete clusters[index].notes;
-
-    chrome.storage.local.set({ clusters }, () => {
-      editForm.style.display = 'none';
-      document.getElementById('add-btn').style.display = 'block';
-      if (document.getElementById('quick-import-btn')) {
-        document.getElementById('quick-import-btn').style.display = 'block';
+    // Re-read storage and locate by identity so edits can't be written onto the
+    // wrong cluster (or revert an intervening change) via a stale captured index.
+    chrome.storage.local.get('clusters', ({ clusters: fresh = [] }) => {
+      let i = findClusterIndex(fresh, cluster);
+      if (i === -1 && fresh[index]) i = index; // last-resort fallback
+      if (i === -1) {
+        showStatus('error', '❌ Could not find the cluster to update (it may have been removed).');
+        return;
       }
-      loadClusters();
-      showStatus('success', `✅ ${name} updated!`);
+
+      // Update cluster (preserve existing fields like lastLogin, pinned)
+      fresh[i] = { ...fresh[i], name, url, user, password, type };
+      if (role) fresh[i].role = role; else delete fresh[i].role;
+      if (group) fresh[i].group = group; else delete fresh[i].group;
+      if (tags.length > 0) fresh[i].tags = tags; else delete fresh[i].tags;
+      if (notes) fresh[i].notes = notes; else delete fresh[i].notes;
+
+      chrome.storage.local.set({ clusters: fresh }, () => {
+        editForm.style.display = 'none';
+        document.getElementById('add-btn').style.display = 'block';
+        if (document.getElementById('quick-import-btn')) {
+          document.getElementById('quick-import-btn').style.display = 'block';
+        }
+        loadClusters();
+        showStatus('success', `✅ ${name} updated!`);
+      });
     });
   });
 
@@ -902,7 +929,7 @@ function loadClusters() {
       header.addEventListener('dragover', (e) => {
         e.preventDefault();
         e.stopPropagation();
-        if (draggedElement && draggedElement.classList.contains('cluster-item') && !draggedElement.closest('.cluster-group') !== groupDiv) {
+        if (draggedElement && draggedElement.classList.contains('cluster-item') && draggedElement.closest('.cluster-group') !== groupDiv) {
           header.classList.add('drag-over');
         }
       });
@@ -3540,8 +3567,19 @@ function handleDrop(e) {
   const targetIndex = parseInt(target.dataset.index);
 
   chrome.storage.local.get('clusters', ({ clusters = [] }) => {
+    const targetRef = clusters[targetIndex]; // capture before splice shifts indices
     const [movedCluster] = clusters.splice(draggedIndex, 1);
-    clusters.splice(targetIndex, 0, movedCluster);
+    // After removing the dragged item, indices at/after it shift left by one, so
+    // when dragging downward the target slot is one less than its original index.
+    const insertAt = draggedIndex < targetIndex ? targetIndex - 1 : targetIndex;
+    // Dropping onto a card in another group should move the cluster into that
+    // group; otherwise loadClusters re-groups by the `group` field and the card
+    // visually snaps back to where it came from.
+    if (targetRef) {
+      if (targetRef.group) movedCluster.group = targetRef.group;
+      else delete movedCluster.group;
+    }
+    clusters.splice(insertAt, 0, movedCluster);
     chrome.storage.local.set({ clusters }, loadClusters);
   });
 }
@@ -3626,7 +3664,11 @@ function handleGroupDrop(e) {
       }
     });
 
-    chrome.storage.local.set({ clusters: newClusters });
+    // Re-render from the new order so every card's data-index (and the array
+    // captured by render closures) is rebuilt. Without this, cards kept stale
+    // indices and a later edit/delete/login hit the wrong cluster or reverted
+    // the reorder.
+    chrome.storage.local.set({ clusters: newClusters }, loadClusters);
   });
 }
 
@@ -5833,6 +5875,6 @@ if (typeof module !== 'undefined' && module.exports) {
     escapeHtml, extractBaseDomain, groupClusters, getLoginTooltip,
     parseJSON, parseYAML, parseEnv, isOpenShiftClusterURL,
     parseJenkinsConsoleOutput,
-    buildShareLink, decodeSharePayload,
+    buildShareLink, decodeSharePayload, findClusterIndex,
   };
 }
