@@ -1337,6 +1337,11 @@ function waitForTabAndLogin(tabId, cluster, btn) {
   let stabilizeTimer = null;
   let certErrorShown = false;
   let certJustAccepted = false;
+  // Guard against overlapping performLogin injections (main path + the forced
+  // post-cert-acceptance path, and back-to-back "complete" events) which could
+  // fill and submit the login form twice.
+  let injecting = false;
+  let forcedTimer = null;
 
   // Store the source cluster URL in the tab's sessionStorage for OAuth redirect tracking
   // This helps the content script match the correct cluster when OAuth strips nested domains
@@ -1408,15 +1413,16 @@ function waitForTabAndLogin(tabId, cluster, btn) {
           }
 
           // Force a retry after 2 seconds in case no more page updates come
-          setTimeout(() => {
-            if (!settled && certJustAccepted) {
+          forcedTimer = setTimeout(() => {
+            if (!settled && !injecting && certJustAccepted) {
               console.log('[Auto-Login] Forcing login attempt after cert acceptance timeout...');
               chrome.tabs.get(tabId, (tab) => {
                 if (chrome.runtime.lastError || !tab) return;
 
                 // Manually trigger login injection
-                if (tab.url && tab.url.startsWith('https://')) {
+                if (tab.url && tab.url.startsWith('https://') && !injecting) {
                   certJustAccepted = false;
+                  injecting = true;
                   if (btn) btn.textContent = 'Logging in...';
 
                   // Set source cluster URL before login attempt
@@ -1441,8 +1447,11 @@ function waitForTabAndLogin(tabId, cluster, btn) {
                       watchForSuccess(tabId, cluster, btn);
                       settled = true;
                       chrome.tabs.onUpdated.removeListener(listener);
+                    } else {
+                      injecting = false; // allow a later retry
                     }
                   }).catch((err) => {
+                    injecting = false;
                     console.log(`[Auto-Login] Forced script injection failed: ${err.message || err}`);
                   });
                 }
@@ -1455,7 +1464,7 @@ function waitForTabAndLogin(tabId, cluster, btn) {
         }
 
         // If we landed back on the console (login succeeded via SSO), done
-        if (currentUrl.includes(extractDomain(cluster.url)) && !isLoginPage(currentUrl)) {
+        if (isSameClusterHost(currentUrl, cluster.url) && !isLoginPage(currentUrl)) {
           if (!settled) {
             settled = true;
             chrome.tabs.onUpdated.removeListener(listener);
@@ -1477,7 +1486,12 @@ function waitForTabAndLogin(tabId, cluster, btn) {
         }
 
         // Inject login script into whatever page we're on (OAuth or console login)
-        if (!settled && !isCertError && currentUrl.startsWith('https://')) {
+        if (!settled && !injecting && !isCertError && currentUrl.startsWith('https://')) {
+          // A login attempt is now in flight; block overlapping injections and
+          // cancel any pending forced (cert-acceptance) attempt.
+          injecting = true;
+          if (forcedTimer) { clearTimeout(forcedTimer); forcedTimer = null; }
+
           // If we just recovered from cert error, clear the flag
           if (certJustAccepted) {
             console.log('[Auto-Login] Page loaded after cert acceptance, now attempting login...');
@@ -1510,6 +1524,7 @@ function waitForTabAndLogin(tabId, cluster, btn) {
             if (result === 'no_form') {
               // No login form found — page is still redirecting, keep waiting
               console.log('[Auto-Login] No form found yet, will retry on next page update...');
+              injecting = false; // allow the next page-update to retry
               return;
             }
             if (result === 'ok' || result === 'submitted') {
@@ -1518,9 +1533,12 @@ function waitForTabAndLogin(tabId, cluster, btn) {
               watchForSuccess(tabId, cluster, btn);
               settled = true;
               chrome.tabs.onUpdated.removeListener(listener);
+            } else {
+              injecting = false;
             }
           }).catch((err) => {
             // Script injection failed (e.g. chrome:// page), keep waiting
+            injecting = false;
             console.log(`[Auto-Login] Script injection failed: ${err.message || err}`);
           });
         } else if (!settled && isCertError) {
@@ -1553,12 +1571,11 @@ function waitForTabAndLogin(tabId, cluster, btn) {
 
 // ── Watch for successful redirect back to console ─────
 function watchForSuccess(tabId, cluster, btn) {
-  const domain = extractDomain(cluster.url);
   let done = false;
   const successListener = (id, info, tab) => {
     if (id !== tabId || info.status !== 'complete') return;
     const url = tab.url || '';
-    if (url.includes(domain) && !isLoginPage(url)) {
+    if (isSameClusterHost(url, cluster.url) && !isLoginPage(url)) {
       done = true;
       chrome.tabs.onUpdated.removeListener(successListener);
 
@@ -1587,13 +1604,15 @@ function watchForSuccess(tabId, cluster, btn) {
       showStatus('success', `✅ Logged into ${cluster.name}!`);
       if (btn) { btn.disabled = false; btn.textContent = 'Login'; }
     }
-    // If redirected to an error page. Match the same failure reasons as the
-    // content script (authentication_error / access_denied / login_failed), not
-    // just a loose "login"+"error" substring pair, so all auth failures are caught.
-    if (url.includes('reason=authentication_error') ||
+    // If redirected to an error page. Match the explicit failure reasons the
+    // content script uses (authentication_error / access_denied / login_failed).
+    // `else if` so a single URL that happens to satisfy both the success and
+    // error shapes can't run the error block after a real success (which would
+    // wrongly disable auto-login). The loose "login"+"error" substring pair was
+    // dropped — it false-matched and could override a success.
+    else if (url.includes('reason=authentication_error') ||
         url.includes('reason=access_denied') ||
-        url.includes('error=login_failed') ||
-        (url.includes('login') && url.includes('error'))) {
+        url.includes('error=login_failed')) {
       done = true;
       chrome.tabs.onUpdated.removeListener(successListener);
 
@@ -1646,7 +1665,20 @@ function normalizeURL(url) {
 }
 
 function isLoginPage(url) {
-  return url.includes('/login') || url.includes('oauth') || url.includes('inputUsername');
+  // Anchor the match so a console resource that merely contains "oauth"/"login"
+  // as a substring (e.g. a namespace path or query param) isn't misread as a
+  // login page — which would make success detection never fire.
+  try {
+    const u = new URL(url);
+    const host = u.hostname;
+    const path = u.pathname;
+    if (host.startsWith('oauth-') || host.includes('oauth-openshift')) return true;
+    if (/(^|\/)(oauth|login)(\/|$)/.test(path)) return true;
+    if (url.includes('inputUsername')) return true;
+    return false;
+  } catch {
+    return url.includes('/login') || url.includes('oauth') || url.includes('inputUsername');
+  }
 }
 
 // ── Detect SSL certificate error pages ────────────────
@@ -1655,19 +1687,34 @@ function isCertificateErrorPage(url, title) {
   if (url.startsWith('chrome-error://')) return true;
   if (url.startsWith('about:neterror')) return true;
 
-  // If we have a regular HTTPS URL, it's not an error page
-  // (even if the title mentions certificate/privacy, the user has clicked "Proceed")
-  if (url.startsWith('https://') || url.startsWith('http://')) return false;
-
-  // Check page title for certificate/privacy errors (only if URL is suspicious)
+  // IMPORTANT: Chrome keeps the original https:// URL in tab.url while showing
+  // the SSL interstitial; only the tab TITLE changes ("Privacy error" / "Your
+  // connection is not private"). So we must check the title regardless of
+  // scheme — short-circuiting https to false (as before) missed the common
+  // self-signed-cluster case and broke the "click Proceed" flow. Once the user
+  // proceeds, the real page's title no longer matches these keywords.
   const lowerTitle = (title || '').toLowerCase();
   const errorKeywords = [
     'privacy error',
     'not private',
-    'your connection is not private'
+    'your connection is not private',
+    'certificate error'
   ];
 
   return errorKeywords.some(keyword => lowerTitle.includes(keyword));
+}
+
+// True when a landing URL is on the same host as the cluster's console URL.
+// Uses exact hostname comparison (with a dot-boundary fallback) instead of a
+// loose substring match, which false-positived on lookalike/embedded hostnames.
+function isSameClusterHost(pageUrl, clusterUrl) {
+  try {
+    const a = new URL(pageUrl).hostname;
+    const b = new URL(clusterUrl).hostname;
+    return a === b || a.endsWith('.' + b) || b.endsWith('.' + a);
+  } catch {
+    return false;
+  }
 }
 
 // ── Injected login script (runs inside the OAuth/login tab) ──
@@ -5679,7 +5726,7 @@ function showImportStatus(type, message) {
 if (typeof module !== 'undefined' && module.exports) {
   module.exports = {
     formatRelativeTime, getGroupColor, detectRole, getLoginUrl,
-    normalizeURL, extractDomain, isLoginPage, isCertificateErrorPage,
+    normalizeURL, extractDomain, isLoginPage, isCertificateErrorPage, isSameClusterHost,
     escapeHtml, extractBaseDomain, groupClusters, getLoginTooltip,
     parseJSON, parseYAML, parseEnv, isOpenShiftClusterURL,
     parseJenkinsConsoleOutput,
