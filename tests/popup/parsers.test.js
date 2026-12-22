@@ -246,4 +246,58 @@ C1_PASSWORD=p
     const result = parseEnv(input);
     expect(result[0].url).toBe('https://c1.example.com');
   });
+
+  it('supports _USERNAME / _CONSOLE_URL / _PWD aliases and defaults type', () => {
+    const input = `
+C1_CONSOLE_URL=https://c1.example.com
+C1_USERNAME=admin
+C1_PWD=secret
+`;
+    const result = parseEnv(input);
+    expect(result).toHaveLength(1);
+    expect(result[0].url).toBe('https://c1.example.com');
+    expect(result[0].user).toBe('admin');
+    expect(result[0].password).toBe('secret');
+    expect(result[0].type).toBe('openshift');
+  });
+});
+
+describe('parser regression fixes', () => {
+  it('parseJSON imports a single (non-array) cluster object', () => {
+    const input = JSON.stringify({ name: 'solo', url: 'https://solo.example.com', user: 'admin', password: 'p' });
+    const result = parseJSON(input);
+    expect(result).toHaveLength(1);
+    expect(result[0].name).toBe('solo');
+  });
+
+  it('parseYAML preserves interior quotes in passwords', () => {
+    const input = 'clusters:\n  - name: c1\n    url: https://c1.example.com\n    user: admin\n    password: "p@s\'s"\n';
+    const result = parseYAML(input);
+    expect(result[0].password).toBe("p@s's");
+  });
+
+  it('parseYAML accepts a list item whose first key is not name', () => {
+    const input = 'clusters:\n  - url: https://c1.example.com\n    name: c1\n    user: admin\n    password: p\n';
+    const result = parseYAML(input);
+    expect(result).toHaveLength(1);
+    expect(result[0].name).toBe('c1');
+    expect(result[0].url).toBe('https://c1.example.com');
+  });
+
+  it('parseYAML strips trailing inline comments from values', () => {
+    const input = 'clusters:\n  - name: c1\n    url: https://c1.example.com # prod\n    user: admin\n    password: p\n';
+    const result = parseYAML(input);
+    expect(result[0].url).toBe('https://c1.example.com');
+  });
+
+  it('parseYAML defaults type to openshift', () => {
+    const input = 'clusters:\n  - name: c1\n    url: https://c1.example.com\n    user: admin\n    password: p\n';
+    const result = parseYAML(input);
+    expect(result[0].type).toBe('openshift');
+  });
+
+  it('parseJSON normalizes a non-standard type', () => {
+    const input = JSON.stringify([{ name: 'c1', url: 'https://c1', user: 'a', password: 'p', type: 'VSphere' }]);
+    expect(parseJSON(input)[0].type).toBe('vsphere');
+  });
 });
