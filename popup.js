@@ -3709,7 +3709,9 @@ document.getElementById('browse-btn').addEventListener('click', () => fileInput.
 function processFile(file) {
   const reader = new FileReader();
   reader.onload = (e) => {
-    const content = e.target.result;
+    // Strip a leading UTF-8 BOM, which otherwise breaks JSON.parse and the
+    // YAML `clusters:` / list-item detection on the first line.
+    const content = String(e.target.result || '').replace(/^\uFEFF/, '');
     const ext = file.name.split('.').pop().toLowerCase();
     let clusters = [];
     let error = null;
@@ -3744,9 +3746,80 @@ function processFile(file) {
 }
 
 // ── JSON parser ───────────────────────────────────────
+// Normalize a platform type to one of the two the UI understands.
+function normalizeType(t) {
+  return String(t || '').trim().toLowerCase() === 'vsphere' ? 'vsphere' : 'openshift';
+}
+
+// Extract top-level balanced JSON spans ({...} / [...]) from arbitrary text,
+// respecting string literals. Used instead of a lazy `[{][\s\S]*?[}\]]` regex,
+// which truncates an array-of-objects at the first "}" and yields invalid JSON.
+function extractBalancedJson(text) {
+  const spans = [];
+  for (let i = 0; i < text.length; i++) {
+    const open = text[i];
+    if (open !== '{' && open !== '[') continue;
+    const close = open === '{' ? '}' : ']';
+    let depth = 0, inStr = false, esc = false;
+    for (let j = i; j < text.length; j++) {
+      const ch = text[j];
+      if (inStr) {
+        if (esc) esc = false;
+        else if (ch === '\\') esc = true;
+        else if (ch === '"') inStr = false;
+      } else if (ch === '"') {
+        inStr = true;
+      } else if (ch === open) {
+        depth++;
+      } else if (ch === close) {
+        depth--;
+        if (depth === 0) { spans.push(text.slice(i, j + 1)); i = j; break; }
+      }
+    }
+  }
+  return spans;
+}
+
+// Clean a raw YAML scalar: drop a trailing unquoted inline comment and strip a
+// single matched surrounding quote pair WITHOUT removing interior quotes.
+function cleanYamlValue(raw) {
+  let v = String(raw == null ? '' : raw).trim();
+  if (!/^["']/.test(v)) {
+    const hashIdx = v.search(/\s#/);
+    if (hashIdx >= 0) v = v.slice(0, hashIdx).trim();
+  }
+  const m = v.match(/^(['"])([\s\S]*)\1$/);
+  if (m) v = m[2];
+  return v;
+}
+
+// Apply a single key/value onto a cluster-in-progress (used for both inline
+// "- key: val" list-starts and subsequent indented lines).
+function assignYamlKV(current, rawKey, rawVal) {
+  const key = String(rawKey).toLowerCase();
+  const val = cleanYamlValue(rawVal);
+  if (key === 'name') current.name = val;
+  else if (key === 'url' || key === 'console_url' || key === 'consoleurl') current.url = normalizeURL(val);
+  else if (key === 'user' || key === 'username') current.user = val;
+  else if (key === 'password' || key === 'pass' || key === 'pwd') current.password = val;
+  else if (key === 'role') current.role = val;
+  else if (key === 'group') current.group = val;
+  else if (key === 'type') current.type = normalizeType(val);
+}
+
 function parseJSON(content) {
   const data = JSON.parse(content);
-  const arr = Array.isArray(data) ? data : (data.clusters || Object.values(data));
+  let arr;
+  if (Array.isArray(data)) {
+    arr = data;
+  } else if (data && Array.isArray(data.clusters)) {
+    arr = data.clusters;
+  } else if (data && (data.url || data.console_url || data.consoleUrl || data.user || data.username || data.name)) {
+    // A single cluster object (not wrapped in an array) — common hand-written shape.
+    arr = [data];
+  } else {
+    arr = Object.values(data);
+  }
 
   return arr.map(c => {
     const cluster = {
@@ -3756,7 +3829,7 @@ function parseJSON(content) {
       password: c.password || c.pass         || c.pwd          || '',
       role:     c.role     || '',
       group:    c.group    || '',   // RDR group — Jenkins job ID
-      type:     c.type     || 'openshift',
+      type:     normalizeType(c.type),
     };
 
     // Preserve kubeconfigUrl if present (not content - too large)
@@ -3772,37 +3845,36 @@ function parseYAML(content) {
   let current = null;
   let inClustersList = false;
 
+  const finish = (c) => {
+    if (c && c.url && c.user && c.password) {
+      if (!c.type) c.type = 'openshift';
+      clusters.push(c);
+    }
+  };
+
   for (let line of content.split('\n')) {
     const trimmed = line.trim();
     if (!trimmed || trimmed.startsWith('#')) continue;
 
-    // Detect list item start
-    if (trimmed.startsWith('- name:') || (trimmed === '-' && line.match(/^\s*-\s*$/))) {
-      if (current && current.url && current.user && current.password) clusters.push(current);
+    // Detect a list-item start: any "- key: value" (YAML key order isn't
+    // significant, so don't require the first key to be `name`), or a bare "-".
+    const listItem = trimmed.match(/^-\s*(\w+)\s*:\s*(.*)$/);
+    if (listItem || /^-\s*$/.test(trimmed)) {
+      finish(current);
       current = {};
       inClustersList = true;
-      const val = trimmed.replace(/^-\s*name:\s*/, '').replace(/['"]/g, '').trim();
-      if (val) current.name = val;
+      if (listItem) assignYamlKV(current, listItem[1], listItem[2]);
       continue;
     }
 
     if (!inClustersList && trimmed.startsWith('clusters:')) { inClustersList = true; continue; }
 
     if (current) {
-      const match = trimmed.match(/^(\w+):\s*(.+)$/);
-      if (match) {
-        const key = match[1].toLowerCase();
-        const val = match[2].replace(/['"]/g, '').trim();
-        if (key === 'name')     current.name     = val;
-        if (key === 'url')      current.url      = normalizeURL(val);
-        if (key === 'user' || key === 'username') current.user = val;
-        if (key === 'password' || key === 'pass' || key === 'pwd') current.password = val;
-        if (key === 'role')     current.role     = val;
-        if (key === 'group')    current.group    = val;
-      }
+      const match = trimmed.match(/^(\w+)\s*:\s*(.+)$/);
+      if (match) assignYamlKV(current, match[1], match[2]);
     }
   }
-  if (current && current.url && current.user && current.password) clusters.push(current);
+  finish(current);
 
   if (clusters.length === 0) throw new Error('No clusters found in YAML');
   return clusters;
@@ -3824,22 +3896,25 @@ function parseEnv(content) {
   const clusters = [];
   const prefixes = new Set();
 
-  // Find all prefixes that have at least URL + USER + PASSWORD
+  // Longest-first so e.g. "_CONSOLE_URL" is matched before "_URL" (otherwise the
+  // prefix would wrongly keep the "_CONSOLE" segment).
+  const SUFFIXES = ['_CONSOLE_URL', '_PASSWORD', '_USERNAME', '_URL', '_USER', '_PASS', '_PWD', '_NAME', '_TYPE'];
   for (const key of Object.keys(vars)) {
-    const suffix = ['_URL', '_USER', '_PASSWORD', '_NAME'].find(s => key.endsWith(s));
+    const suffix = SUFFIXES.find(s => key.endsWith(s));
     if (suffix) prefixes.add(key.slice(0, key.length - suffix.length));
   }
 
   for (const prefix of prefixes) {
-    const url  = vars[`${prefix}_URL`];
-    const user = vars[`${prefix}_USER`];
-    const pass = vars[`${prefix}_PASSWORD`];
+    const url  = vars[`${prefix}_URL`]  || vars[`${prefix}_CONSOLE_URL`];
+    const user = vars[`${prefix}_USER`] || vars[`${prefix}_USERNAME`];
+    const pass = vars[`${prefix}_PASSWORD`] || vars[`${prefix}_PASS`] || vars[`${prefix}_PWD`];
     if (url && user && pass) {
       clusters.push({
         name:     vars[`${prefix}_NAME`] || prefix.charAt(0) + prefix.slice(1).toLowerCase(),
         url: normalizeURL(url),
         user,
         password: pass,
+        type: normalizeType(vars[`${prefix}_TYPE`]),
       });
     }
   }
@@ -3965,21 +4040,40 @@ function confirmImport() {
         return;
       }
 
-      const existing = new Set(clusters.map(c => c.url));
-      let added = 0, skipped = 0;
+      // Key on url+user so a second account on the same cluster isn't dropped,
+      // and update the index inside the loop so duplicates WITHIN this import are
+      // also deduped (not just against pre-existing clusters).
+      const keyOf = (c) => `${c.url}\u0000${c.user || ''}`;
+      const indexByKey = new Map(clusters.map((c, i) => [keyOf(c), i]));
+      let added = 0, skipped = 0, updated = 0;
 
       for (const c of pendingClusters) {
-        if (existing.has(c.url)) {
-          skipped++;
+        const k = keyOf(c);
+        if (indexByKey.has(k)) {
+          // Already present: refresh credentials/kubeconfig if the import carries
+          // newer values (e.g. a re-run Jenkins job regenerated the password),
+          // instead of silently keeping stale secrets. Reported, not silent.
+          const existingCluster = clusters[indexByKey.get(k)];
+          let changed = false;
+          if (c.password && c.password !== existingCluster.password) {
+            existingCluster.password = c.password;
+            changed = true;
+          }
+          if (c.kubeconfigUrl && c.kubeconfigUrl !== existingCluster.kubeconfigUrl) {
+            existingCluster.kubeconfigUrl = c.kubeconfigUrl;
+            changed = true;
+          }
+          if (changed) updated++; else skipped++;
           continue;
         }
         // Add createdAt timestamp
         c.createdAt = Date.now();
         clusters.push(c);
+        indexByKey.set(k, clusters.length - 1);
         added++;
       }
 
-      if (added === 0) {
+      if (added === 0 && updated === 0) {
         showStatus('info', `ℹ️ All ${skipped} cluster(s) already exist (duplicates skipped)`);
         document.getElementById('preview-list').style.display = 'none';
         pendingClusters = [];
@@ -4003,10 +4097,11 @@ function confirmImport() {
 
         loadClusters();
 
-        const msg = skipped > 0
-          ? `✅ Imported ${added} cluster(s). Skipped ${skipped} duplicate(s).`
-          : `✅ Imported ${added} cluster(s) successfully!`;
-        showStatus('success', msg);
+        const parts = [];
+        if (added > 0) parts.push(`Imported ${added}`);
+        if (updated > 0) parts.push(`updated ${updated}`);
+        if (skipped > 0) parts.push(`skipped ${skipped} duplicate(s)`);
+        showStatus('success', `✅ ${parts.join(', ')}.`);
       });
     });
   } catch (error) {
@@ -4789,6 +4884,11 @@ function extractPasswordsFromDescription(htmlDescription, debugLog = console.log
       for (let j = i - 1; j >= Math.max(0, i - 20); j--) {
         const prevLine = lines[j].trim();
 
+        // Stop at the previous Password line: a name appearing before it belongs
+        // to THAT password's stanza, not this one. Prevents two passwords from
+        // both resolving to the same nearest cluster name (mispairing/data loss).
+        if (/(?:Password|Pass|Pwd):\s*\S/i.test(prevLine)) break;
+
         // First try: Extract from URLs (Web Console or kubeconfig paths)
         // Pattern 1: console-openshift-console.apps.CLUSTERNAME.domain.com
         let urlMatch = prevLine.match(/console-openshift-console\.apps\.([a-zA-Z0-9_-]+)\./);
@@ -5544,9 +5644,8 @@ function parseJenkinsConsoleOutput(consoleText, jenkinsUrl, debugLog = console.l
       parse: (text) => {
         const results = [];
 
-        // Try to find JSON arrays or objects
-        const jsonBlockRegex = /[[{][\s\S]*?[\]}]/g;
-        const matches = text.match(jsonBlockRegex) || [];
+        // Find balanced JSON arrays/objects (handles [{...},{...}] correctly).
+        const matches = extractBalancedJson(text);
 
         for (const match of matches) {
           try {
@@ -5593,7 +5692,11 @@ function parseJenkinsConsoleOutput(consoleText, jenkinsUrl, debugLog = console.l
         // Look for patterns like:
         // Name: HUB  URL: https://...  User: admin  Password: xxx
         // or multi-line blocks
-        const blockRegex = /(?:Name|Cluster|CLUSTER_NAME)\s*[:\s]\s*([^\n]+)[\s\S]*?(?:URL|Console|CONSOLE_URL)\s*[:\s]\s*(https?:\/\/[^\s]+)[\s\S]*?(?:User|Username|USER)\s*[:\s]\s*([^\s]+)[\s\S]*?(?:Password|Pass|PASSWORD)\s*[:\s]\s*([^\s]+)/gi;
+        // Gaps between fields are bounded ({0,500}) rather than unbounded
+        // ([\s\S]*?) so a large pasted log without a trailing Password token can't
+        // trigger catastrophic backtracking. Cluster stanzas are small, so 500
+        // chars between fields is ample.
+        const blockRegex = /(?:Name|Cluster|CLUSTER_NAME)\s*[:\s]\s*([^\n]+)[\s\S]{0,500}?(?:URL|Console|CONSOLE_URL)\s*[:\s]\s*(https?:\/\/[^\s]+)[\s\S]{0,500}?(?:User|Username|USER)\s*[:\s]\s*([^\s]+)[\s\S]{0,500}?(?:Password|Pass|PASSWORD)\s*[:\s]\s*([^\s]+)/gi;
 
         let match;
         while ((match = blockRegex.exec(text)) !== null) {
