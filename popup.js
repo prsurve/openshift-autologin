@@ -1528,10 +1528,12 @@ function waitForTabAndLogin(tabId, cluster, btn) {
 // ── Watch for successful redirect back to console ─────
 function watchForSuccess(tabId, cluster, btn) {
   const domain = extractDomain(cluster.url);
+  let done = false;
   const successListener = (id, info, tab) => {
     if (id !== tabId || info.status !== 'complete') return;
     const url = tab.url || '';
     if (url.includes(domain) && !isLoginPage(url)) {
+      done = true;
       chrome.tabs.onUpdated.removeListener(successListener);
 
       // Clear the source cluster URL from sessionStorage after successful login
@@ -1559,8 +1561,14 @@ function watchForSuccess(tabId, cluster, btn) {
       showStatus('success', `✅ Logged into ${cluster.name}!`);
       if (btn) { btn.disabled = false; btn.textContent = 'Login'; }
     }
-    // If redirected to an error page
-    if (url.includes('login') && url.includes('error')) {
+    // If redirected to an error page. Match the same failure reasons as the
+    // content script (authentication_error / access_denied / login_failed), not
+    // just a loose "login"+"error" substring pair, so all auth failures are caught.
+    if (url.includes('reason=authentication_error') ||
+        url.includes('reason=access_denied') ||
+        url.includes('error=login_failed') ||
+        (url.includes('login') && url.includes('error'))) {
+      done = true;
       chrome.tabs.onUpdated.removeListener(successListener);
 
       // Clear source cluster URL on error too
@@ -1590,9 +1598,14 @@ function watchForSuccess(tabId, cluster, btn) {
   };
   chrome.tabs.onUpdated.addListener(successListener);
 
-  // Timeout
+  // Timeout: if neither success nor an error redirect was observed, stop
+  // listening and restore the UI so the button never gets stuck on "Logging in...".
   setTimeout(() => {
     chrome.tabs.onUpdated.removeListener(successListener);
+    if (!done) {
+      showStatus('info', `⏳ Couldn't confirm login for ${cluster.name}. Check the tab — you may already be logged in.`);
+      if (btn) { btn.disabled = false; btn.textContent = 'Login'; }
+    }
   }, 20000);
 }
 
