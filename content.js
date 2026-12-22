@@ -268,32 +268,10 @@
             vendor
           });
 
-          // Re-enable auto-login for this cluster immediately upon manual login attempt
-          // This ensures auto-login works again after user fixes their credentials
-          safeStorageGet('clusters', ({ clusters = [] }) => {
-            // Use the same matching logic to find the cluster
-            const matchedCluster = matchCluster(clusters);
-            if (matchedCluster) {
-              const sessionKey = `os-autologin-disabled-${matchedCluster.url}`;
-
-              // Clear sessionStorage flag immediately
-              safeSessionRemove(sessionKey);
-              console.log(`[Auto-Login Content] Cleared sessionStorage disable flag for ${matchedCluster.name}`);
-
-              if (matchedCluster.autoLoginDisabled) {
-                const clusterIndex = clusters.findIndex(c => c.url === matchedCluster.url);
-                if (clusterIndex !== -1) {
-                  const clusterName = clusters[clusterIndex].name;
-                  delete clusters[clusterIndex].autoLoginDisabled;
-                  safeStorageSet({ clusters }, () => {
-                    console.log(`[Auto-Login Content] ✅ Re-enabled auto-login for ${clusterName} - manual login detected`);
-                    // Show success toast after a short delay (wait for page to redirect)
-                    setTimeout(() => showSuccessToast(clusterName), 1500);
-                  });
-                }
-              }
-            }
-          });
+          // NOTE: Auto-login is intentionally NOT re-enabled here. A submit click only means an
+          // ATTEMPT, not a successful login — re-enabling now would revive auto-login even for a
+          // wrong password, causing it to flap against the authentication_error handler.
+          // Re-enabling happens in checkAfterLogin(), once we're confirmed back on the console.
         });
       }
     };
@@ -655,9 +633,13 @@
     // Collect all potential matches with their specificity score
     const matches = [];
 
-    // CRITICAL: On OAuth pages, extract the redirect_uri parameter to determine source cluster
-    // This is essential when multiple clusters share the same OAuth server
-    if ((currentHost.startsWith('oauth-') || currentUrl.includes('/oauth/')) && !sourceClusterUrl) {
+    // CRITICAL: On OAuth pages, extract the redirect_uri parameter to determine source cluster.
+    // This is essential when multiple clusters share the same OAuth server: the OAuth host is a
+    // single origin, so a stored `os-autologin-source` from a PREVIOUS cluster is visible here and
+    // would otherwise cause the wrong cluster's credentials to be filled. redirect_uri always
+    // reflects the cluster that initiated THIS flow, so it is authoritative — parse it
+    // unconditionally and let it override any stale stored source.
+    if (currentHost.startsWith('oauth-') || currentUrl.includes('/oauth/')) {
       try {
         const url = new URL(currentUrl);
         // Check for redirect_uri in URL params
@@ -728,7 +710,7 @@
             // CRITICAL: Use this cluster immediately for THIS request (don't wait for sessionStorage)
             // Give it maximum specificity so it always wins
             matches.push({ cluster: matchingCluster, specificity: 30000 });
-          } else {
+          } else if (redirectAppsDomain) {
             console.log('[Auto-Login Content] ⚠️ No cluster found matching redirect apps domain:', redirectAppsDomain);
             console.log('[Auto-Login Content] ⚠️ Blocking auto-login to prevent using wrong cluster credentials');
 
@@ -737,6 +719,12 @@
             // we should NOT fall back to a similar cluster (e.g., f10 base cluster)
             // Set a flag to block auto-login for this page load
             safeSessionSet('os-autologin-blocked-missing-cluster', redirectAppsDomain);
+
+            // A stored source from a PREVIOUS cluster (shared OAuth origin) must not win here:
+            // redirect_uri is authoritative and it points to an unsaved cluster. Drop the stale
+            // source and bail now so the forEach below can't score it at specificity 20000.
+            safeSessionRemove('os-autologin-source');
+            return null;
           }
         }
       } catch (e) {
@@ -800,7 +788,7 @@
               // If we're on an OAuth page and don't have sessionStorage, we need to be more careful
               // Skip this match if there are other clusters with MORE "apps" segments that could have redirected here
               if (isOAuthPage && !sourceClusterUrl && currentAppsCount === 1) {
-                const hasNestedClusters = clusters.some(otherCluster => {
+                const hasNestedClusters = vendorClusters.some(otherCluster => {
                   try {
                     const otherHost = new URL(otherCluster.url).hostname;
                     const otherParts = otherHost.split('.');
@@ -1022,7 +1010,7 @@
 
   // Run after page settles, with retry logic
   let attempts = 0;
-  const maxAttempts = 5;
+  const maxAttempts = 12;
 
   function tryRun() {
     attempts++;
@@ -1672,6 +1660,7 @@
               delete clusters[matchingClusterIndex].autoLoginDisabled;
               safeStorageSet({ clusters }, () => {
                 console.log(`[Auto-Login Content] ✅ Re-enabled auto-login for ${matchedCluster.name} after successful manual login`);
+                showSuccessToast(matchedCluster.name);
               });
             }
           }
