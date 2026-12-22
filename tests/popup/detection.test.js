@@ -121,8 +121,12 @@ describe('isCertificateErrorPage', () => {
     expect(isCertificateErrorPage('data:text/html', 'Privacy Error')).toBe(true);
   });
 
-  it('ignores error titles on HTTPS URLs', () => {
-    expect(isCertificateErrorPage('https://example.com', 'Privacy Error')).toBe(false);
+  // Chrome keeps the original https:// URL in tab.url while showing the SSL
+  // interstitial; only the title changes to "Privacy error"/"not private". So an
+  // https URL with such a title IS the interstitial and must be detected —
+  // otherwise self-signed clusters break the "click Proceed" flow.
+  it('detects error from title even on HTTPS URLs (the interstitial keeps the https URL)', () => {
+    expect(isCertificateErrorPage('https://example.com', 'Privacy Error')).toBe(true);
   });
 });
 

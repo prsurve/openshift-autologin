@@ -118,6 +118,23 @@ describe('isLoginPage', () => {
   it('returns false for non-login URLs', () => {
     expect(isLoginPage('https://console.example.com/dashboards')).toBe(false);
   });
+
+  it('does not false-positive on "login" only as a query substring', () => {
+    expect(isLoginPage('https://console.example.com/k8s/all-namespaces/pods?name=mylogin')).toBe(false);
+  });
+});
+
+describe('isSameClusterHost', () => {
+  const { isSameClusterHost } = require('../../popup.js');
+  it('matches exact hostnames', () => {
+    expect(isSameClusterHost('https://console.apps.c1.example.com/x', 'https://console.apps.c1.example.com')).toBe(true);
+  });
+  it('does not match a different cluster sharing a base domain', () => {
+    expect(isSameClusterHost('https://console.apps.c2.example.com/x', 'https://console.apps.c1.example.com')).toBe(false);
+  });
+  it('does not match a lookalike suffix host', () => {
+    expect(isSameClusterHost('https://console.apps.c1.example.com.evil.test/x', 'https://console.apps.c1.example.com')).toBe(false);
+  });
 });
 
 describe('extractBaseDomain', () => {
